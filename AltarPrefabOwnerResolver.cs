@@ -732,6 +732,12 @@ internal static class AltarPrefabOwnerResolver
             new OwnerMapping(normalizedOwnerName, priority);
     }
 
+    internal static bool IsVanillaAssetId(string id)
+    {
+        EnsureVanillaCatalogLoaded();
+        return VanillaAssetIds.Contains(id);
+    }
+
     private static void EnsureVanillaCatalogLoaded()
     {
         if (_vanillaCatalogState != VanillaCatalogState.Uninitialized)
@@ -1115,7 +1121,7 @@ internal static class AltarPrefabOwnerResolver
             ".altar-prefab-owner-cache.txt");
     }
 
-    private static IEnumerable<string> GetVanillaManifestPaths()
+    internal static IEnumerable<string> GetVanillaManifestPaths()
     {
         string manifestDirectoryPath = GetVanillaManifestDirectoryPath();
         yield return Path.Combine(manifestDirectoryPath, "manifest");

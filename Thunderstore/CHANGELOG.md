@@ -1,3 +1,9 @@
+## 1.1.10
+
+- Speed up repeat altar reference scans on hosts and dedicated servers. BossRules can skip unloaded vanilla locations where an earlier scan found no offering bowls or item stands. It still checks known altars, loaded locations, custom locations and the Queen's room.
+- Run `bossrules:reference altar` to force a full scan and refresh the cache if another mod changes locations during loading.
+- Install BossRules 1.1.10 on the host or dedicated server and all clients.
+
 ## 1.1.9
 
 - Update BossRules for Valheim 1.0.30. Fix repeated errors during location spawning and altar reference generation by using the game's current prefab name lookup, including for the Queen's dungeon room. Boss despawn cleanup now uses the active boss counter from 1.0.30.

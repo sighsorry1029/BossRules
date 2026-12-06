@@ -37,6 +37,8 @@ Install the same version on the host or dedicated server and every client. The f
 
 To customize an altar, copy its entry from `BossRules.altar.reference.yml` into `BossRules.altar.yml`. Edit encounters in `BossRules.yml` and powers in `BossRules.forsakenPowers.yml`.
 
+The host remembers unloaded vanilla locations where a scan found no bowls or stands. Known altars, loaded locations and custom locations are checked again. If a mod changes a location during loading, run `bossrules:reference altar` to rebuild the reference and its cache. Deleting `BossRules/cache/.altar-empty-locations.txt` also forces fresh automatic discovery on the next launch.
+
 ## Compatibility
 
 - **YouAreNotWorthy.** Press **Use** at the Queen’s or Frozen King’s inner altar for free attempts until your first personal victory. Item requirements still apply. For the Frozen King, you need the personal key from his outer gate, which costs its usual offering. Free attempts end when you defeat his final phase.

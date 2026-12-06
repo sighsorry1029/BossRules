@@ -24,6 +24,7 @@ internal static class Program
     private static bool Server = true, Authority = true;
     private static int Checks, Builds, Writes, ValidityQueries;
     private static HashSet<AssetID>? LastExclusions;
+    private static bool LastReuse;
     private static Type AltarRuntime = null!;
     private static bool AltarEnabled = true;
     private static int BowlScans, StandScans, Restores;
@@ -47,6 +48,7 @@ internal static class Program
         UnityEngine.Debug.unityLogger.logEnabled = false;
         CheckPrefabNames(plugin);
         Generator = plugin.GetType("BossRules.AltarReferenceGenerator", true)!;
+        CheckEmptyLocationStamp();
         World = (ZoneSystem)FormatterServices.GetUninitializedObject(typeof(ZoneSystem));
         World.m_locations = new List<ZoneSystem.ZoneLocation> { new ZoneSystem.ZoneLocation() };
         string manifestPath = Environment.GetEnvironmentVariable("BOSSRULES_TEST_MWL_MANIFEST")
@@ -172,6 +174,27 @@ internal static class Program
         catch (TargetInvocationException ex) when (ex.GetBaseException().Message == "fixture component state") { }
     }
 
+    private static void CheckEmptyLocationStamp()
+    {
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        Type type = Generator.GetNestedType("EmptyLocations", BindingFlags.NonPublic)!;
+        object New(string inputs) => Activator.CreateInstance(type, flags, null, new object[] { inputs }, null)!;
+        const string ids = "one\ntwo";
+        string stamp = (string)type.GetMethod("Stamp", flags)!.Invoke(New("plugins"), new object[] { "reference", ids })!;
+        string stored = stamp + "\n" + ids;
+        HashSet<string> Read(string text, string inputs = "plugins", string reference = "reference")
+        {
+            object index = New(inputs);
+            type.GetMethod("Read", flags)!.Invoke(index, new object[] { text, reference });
+            return (HashSet<string>)type.GetField("Previous", flags)!.GetValue(index)!;
+        }
+        Check(Read(stored).SetEquals(new[] { "one", "two" }), "matching empty locations are reusable");
+        Check(Read(stored, "changed").Count == 0, "changed inputs invalidate the index");
+        Check(Read(stored, reference: "edited").Count == 0, "edited output invalidates the index");
+        Check(Read(stored + "\nextra").Count == 0, "modified index is ignored");
+        Check(Read(stamp).Count == 0, "truncated index is ignored");
+    }
+
     private static void CheckAutomaticPolicy(Assembly plugin, string manifestPath, string scratch, List<AssetID> ids)
     {
         string header = (string)Generator.GetField("PartialReferenceHeader", Static)!.GetRawConstantValue()!;
@@ -189,6 +212,7 @@ internal static class Program
 
         Reset(); Auto();
         Check(Builds == 1 && LastExclusions == null && Writes == 1, "without MWL, normal full auto scan remains available");
+        Check(LastReuse, "automatic scan consults the empty-location index");
         Auto(); Check(Builds == 1, "completed auto scan does not repeat per Update");
         InstallMwl(Path.Combine(Path.GetDirectoryName(manifestPath)!, "More_World_Locations_AIO.dll"));
         Reset(); Auto();
@@ -197,11 +221,13 @@ internal static class Program
         File.WriteAllText(ReferencePath, placeholder);
         Reset(); Auto();
         Check(Builds == 1 && Writes == 1 && LastExclusions != null && ids.All(LastExclusions.Contains), "automatic scan receives every installed MWL exclusion");
+        Check(LastReuse, "partial automatic scan retains cache eligibility after exclusions");
         Check(LastExclusions!.Count == ids.Count, "exclusions contain only manifest IDs");
         int builds = Builds;
         Auto(); Check(Builds == builds, "restricted auto scan completes once");
         Copy(Generator.GetMethod("ExportFullReference", Static)!).Invoke(null, null);
         Check(Builds == builds + 1 && LastExclusions == null, "explicit full export bypasses automatic MWL exclusions");
+        Check(!LastReuse, "manual export bypasses the automatic index");
 
         MethodInfo capture = Copy(Generator.GetMethod("TryCaptureReferenceEntries", Static)!);
         var excluded = new HashSet<AssetID>(ids);
@@ -209,13 +235,13 @@ internal static class Program
         foreach (AssetID id in ids)
         {
             var location = new ZoneSystem.ZoneLocation { m_prefab = new SoftReference<UnityEngine.GameObject>(id) };
-            object?[] captureArgs = { location, excluded, new HashSet<string>(), loaded, null };
+            object?[] captureArgs = { location, excluded, new HashSet<string>(), loaded, null, null };
             Check(!(bool)capture.Invoke(null, captureArgs)!, "excluded location is rejected");
         }
         Check(ValidityQueries == 0 && loaded.Count == 0, "all MWL exclusions precede even loader validity access");
         AssetID unrelated = new AssetID(0xB055, 0, 0, 1);
         Check(!excluded.Contains(unrelated), "unrelated fixture ID is outside installed manifest");
-        object?[] ordinary = { new ZoneSystem.ZoneLocation { m_prefab = new SoftReference<UnityEngine.GameObject>(unrelated) }, excluded, new HashSet<string>(), loaded, null };
+        object?[] ordinary = { new ZoneSystem.ZoneLocation { m_prefab = new SoftReference<UnityEngine.GameObject>(unrelated) }, excluded, new HashSet<string>(), loaded, null, null };
         capture.Invoke(null, ordinary);
         Check(ValidityQueries == 1, "non-MWL locations reach the normal loader validation");
 
@@ -309,8 +335,9 @@ internal static class Program
     private static bool SameObject(UnityEngine.Object? a, UnityEngine.Object? b) => ReferenceEquals(a, b);
     private static bool DifferentObject(UnityEngine.Object? a, UnityEngine.Object? b) => !ReferenceEquals(a, b);
     private static bool RecordValidity(ref SoftReference<UnityEngine.GameObject> prefab) { ValidityQueries++; return false; }
-    private static string RecordScan(out int count, HashSet<AssetID>? exclusions)
+    private static string RecordScan(out int count, HashSet<AssetID>? exclusions, bool reuse)
     {
+        LastReuse = reuse;
         count = 1; Builds++; LastExclusions = exclusions; return "fixture content";
     }
     private static void RecordWrite(string content) => Writes++;
