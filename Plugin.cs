@@ -16,7 +16,7 @@ namespace BossRules;
 public sealed class BossRulesPlugin : BaseUnityPlugin
 {
     internal const string ModName = "BossRules";
-    internal const string ModVersion = "1.1.10";
+    internal const string ModVersion = "1.1.11";
     internal const string Author = "sighsorry";
     internal const string ModGUID = $"{Author}.{ModName}";
     internal const string AltarYamlFileName = $"{ModName}.altar.yml";
@@ -108,6 +108,8 @@ public sealed class BossRulesPlugin : BaseUnityPlugin
         BossTamedPressureRuntime.ExecuteServerTick();
     }
 
+    private void OnEnable() => ForsakenPowerSelectionRuntime.InputEnabled = true;
+
     private void LateUpdate()
     {
         // Native radial Update samples the pointer first. Poll once, also after logout.
@@ -121,6 +123,7 @@ public sealed class BossRulesPlugin : BaseUnityPlugin
 
     private void OnDisable()
     {
+        ForsakenPowerSelectionRuntime.InputEnabled = false;
         ForsakenPowerSelectionRuntime.CancelInput();
     }
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
@@ -25,6 +26,8 @@ internal static class Program
     private static readonly Dictionary<object, string> DisplayedText = new();
     private static readonly Dictionary<object, bool> ActiveObjects = new();
     private static Localization? FixtureLocalization;
+    private static string BoundPowerKey = "";
+    private static int KeyLookups;
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int ObjectOffsetLookup();
     private static readonly ObjectOffsetLookup UnusedObjectOffset = () => 0;
@@ -72,6 +75,13 @@ internal static class Program
         return false;
     }
     private static bool UseFixtureLocalization(ref Localization __result) { __result = FixtureLocalization!; return false; }
+    private static bool ReadKeyLabel(string __0, ref string __result)
+    {
+        if (__0 != "GP") throw new Exception("Unexpected HUD binding: " + __0);
+        KeyLookups++;
+        __result = BoundPowerKey;
+        return false;
+    }
     private static bool RecordActive(object __instance, bool __0) { ActiveObjects[__instance] = __0; return false; }
     private static bool NoProfilerMarker(ref IntPtr __result) { __result = IntPtr.Zero; return false; }
     private static bool FixtureDataPath(ref string __result) { __result = "unused-fixture-path"; return false; }
@@ -96,89 +106,119 @@ internal static class Program
     private static void Run(string[] args)
     {
         Assembly plugin = Assembly.LoadFrom(args[0]);
-        ToggleChecks(plugin);
+        HoldChecks(plugin);
         NativeContractChecks(plugin);
         ColdOpenAndDescriptionChecks(plugin);
         DescriptionPositionChecks(plugin);
         System.Console.WriteLine($"PASS: {Checks} merged-plugin input and original-game Mono contract checks. Native UI bodies substituted; no Unity scene/input/device execution.");
     }
 
-    private static void ToggleChecks(Assembly plugin)
+    private static void HoldChecks(Assembly plugin)
     {
         Type type = plugin.GetType("BossRules.ForsakenPowerShortcutInput", true)!;
         object state = Activator.CreateInstance(type, true)!;
-        MethodInfo step = type.GetMethod("Step", Instance)!;
+        MethodInfo read = type.GetMethod("ReadPower", Instance)!;
+        MethodInfo menu = type.GetMethod("UpdateMenu", Instance)!;
         void Reset() => type.GetMethod("Reset", Instance)!.Invoke(state, null);
-        void Cancel() => type.GetMethod("Cancel", Instance)!.Invoke(state, null);
-        void Frame(string expected, bool down = false, bool held = false, bool clickDown = false, bool clickUp = false, bool allowed = true)
+        void Power(double time, bool down = false, bool held = true, bool up = false, bool activate = false)
         {
-            string action = step.Invoke(state, new object[] { allowed, down, held, clickDown, clickUp })!.ToString()!;
-            Check(action == expected, $"input: {expected}, got {action}");
+            bool result = (bool)read.Invoke(state, new object[] { down, held, up, time })!;
+            Check(result == activate, $"GP at {time} expected activation={activate}");
         }
-
-        Frame("Open", down: true, held: true); // immediate; no hold threshold
-        Frame("None", held: true);
-        Frame("None"); // release shortcut: stay open
-        Frame("None");
-        Check((bool)type.GetProperty("IsOpen", Instance)!.GetValue(state)!, "menu remains open after shortcut release");
-        Frame("None", clickDown: true);
-        Frame("Commit", clickUp: true);
-        Frame("None", clickUp: true); // no duplicate selection
-
-        Reset();
-        Frame("Open", down: true); // a very short shortcut press still opens
-        Frame("Commit", clickDown: true, clickUp: true); // short complete click after opening
-        Reset();
-        Frame("Open", down: true, held: true, clickDown: true, clickUp: true);
-        Frame("None", clickUp: true); // opening frame's click is never carried forward
-        Frame("None", clickDown: true);
-        Frame("Commit", clickUp: true);
-        Reset();
-        Frame("Open", down: true, held: true);
-        Frame("None", clickUp: true); // mouse held before open: ignore release
-        Frame("None");
-        Frame("Cancel", down: true, held: true); // shortcut toggles closed
-        Frame("None", held: true); // no repeated open while held
-        Frame("None");
-        Frame("Open", down: true, held: true);
-        Frame("None", clickDown: true, held: true);
-        Frame("Commit", clickUp: true, held: true); // selection can precede shortcut release
-        Frame("None", held: true);
-        Frame("None");
-
-        // UI/focus, rebind, feature off, player/HUD identity and explicit cancel
-        // feed the eligibility gate. Cancellation always wins over confirmation.
-        foreach (bool held in new[] { false, true })
+        void Frame(string expected, bool cancel = false, bool clickDown = false, bool clickUp = false, bool allowed = true)
         {
-            Reset();
-            Frame("Open", down: true, held: true);
-            Frame("None", clickDown: true, held: held);
-            Frame("Cancel", clickUp: true, held: held, allowed: false);
-            Frame("None", held: held); // clearing blocker does not reopen
+            string action = menu.Invoke(state, new object[] { allowed, cancel, clickDown, clickUp })!.ToString()!;
+            Check(action == expected, $"menu: {expected}, got {action}");
+        }
+        void Hold()
+        {
+            Power(0, down: true);
             Frame("None");
-            Frame("Open", down: true, held: true);
+            Power(0.33);
+            Frame("Open");
         }
-        Reset();
-        Frame("Open", down: true);
+
+        Power(0, down: true);
+        Frame("None");
+        Power(0.329, held: false, up: true, activate: true);
+        Frame("None");
+        Power(0.34, held: false, up: true); // no second start
+        Power(1, down: true, held: false, up: true, activate: true);
+        Frame("None");
+
+        Hold();
+        Frame("None"); // releasing GP after opening leaves the menu up
+        Frame("None", clickUp: true); // ignore a click held before open
         Frame("None", clickDown: true);
-        Frame("Cancel", down: true, held: true, clickUp: true); // toggle beats selection
+        Frame("Commit", clickUp: true);
+        Frame("None", clickUp: true);
+        Power(0.7, held: false, up: true); // selecting while held cannot cast on release
+
+        // First sample past the threshold can also be the release frame.
+        Power(1, down: true);
+        Power(1.29);
         Frame("None");
-        Reset();
-        Frame("None", down: true, held: true, allowed: false);
-        Frame("None", held: true);
+        Power(1.33, held: false, up: true);
+        Frame("Open", clickDown: true, clickUp: true);
+        Frame("None", clickUp: true);
+        Frame("Commit", clickDown: true, clickUp: true);
+
+        Hold();
+        Frame("None", clickDown: true);
+        Frame("Cancel", cancel: true, clickUp: true); // re-press wins over confirmation
+        Power(0.5, held: false, up: true);
+        Hold();
+        Frame("None", clickDown: true);
+        Frame("Cancel", allowed: false, clickUp: true);
         Frame("None");
-        Frame("None", held: true); // no opening without fresh qualified shortcut down
-        Reset();
-        Frame("Open", down: true, held: true);
-        Cancel(); // failed open, no powers, component disable or focus notification
-        Frame("None", held: true);
+
+        Power(0, down: true);
+        Frame("Cancel", allowed: false); // blocked UI / skipped vanilla input frame
+        Power(0.1, held: false, up: true);
+        Power(1, down: true);
+        Power(1.1, held: false); // lost input without a release
+        Power(1.2, held: false, up: true);
+        Power(2, down: true);
+        Reset(); // component disabled or focus lost
+        Power(2.1, held: false, up: true);
+        Hold();
+        Reset(); // failed radial open
+        Power(0.6);
         Frame("None");
-        Frame("Open", down: true, held: true);
-        Reset();
-        Cancel(); // no in-flight press
-        Frame("None", held: true);
-        Frame("None");
-        Frame("Open", down: true, held: true);
+        Power(0.7, held: false, up: true);
+        Power(1, down: true);
+        Power(1.1, held: false, up: true, activate: true);
+    }
+
+    private static void PowerPatchChecks(Assembly plugin, Harmony harness)
+    {
+        Type patch = plugin.GetType("BossRules.PlayerGuardianPowerInputPatch", true)!;
+        Type selection = plugin.GetType("BossRules.ForsakenPowerSelectionRuntime", true)!;
+        MethodInfo update = typeof(Player).GetMethod("Update", Instance | BindingFlags.DeclaredOnly)!;
+        MethodInfo read = selection.GetMethod("ReadPowerButton", Static)!;
+        MethodInfo start = typeof(Player).GetMethod("StartGuardianPower", Instance)!;
+        MethodInfo down = typeof(ZInput).GetMethod("GetButtonDown", Static)!;
+        var original = PatchProcessor.GetOriginalInstructions(update);
+        int index = original.FindIndex(i => i.Is(OpCodes.Ldstr, "GP"));
+        Check(index >= 0 && original[index + 1].Calls(down), "original GP keyboard input found");
+        Check(harness.CreateClassProcessor(patch).Patch().Count == 1, "bind power input patch to original Player.Update");
+        var current = PatchProcessor.GetCurrentInstructions(update);
+        Check(current.Count == original.Count && current[index].opcode == OpCodes.Ldarg_0 &&
+              current[index + 1].Calls(read) && current.Count(i => i.Calls(read)) == 1,
+            "rewrite only GP input at the original branch");
+        Check(current.Count(i => i.Calls(start)) == 1 && current.Count(i => i.Calls(down)) == original.Count(i => i.Calls(down)) - 1 &&
+              current.Any(i => i.Is(OpCodes.Ldstr, "JoyGP")), "native power start and controller input preserved");
+
+        var transpiler = patch.GetMethod("Transpiler", Static)!;
+        var wrongBranch = PatchProcessor.GetOriginalInstructions(update);
+        wrongBranch[index + 2].opcode = OpCodes.Brfalse;
+        foreach (var incompatible in new[] { original.Where(i => !i.Is(OpCodes.Ldstr, "GP")).ToList(),
+                                              original.Concat(original).ToList(), wrongBranch })
+        {
+            var result = (IEnumerable<CodeInstruction>)transpiler.Invoke(null, new object[] { incompatible })!;
+            Check(result.SequenceEqual(incompatible) && !result.Any(i => i.Calls(read)) &&
+                  !(bool)patch.GetProperty("Installed", Static)!.GetValue(null)!, "unsupported GP input keeps vanilla");
+        }
     }
 
     private static void NativeContractChecks(Assembly plugin)
@@ -194,6 +234,7 @@ internal static class Program
             Type animator = Assembly.Load("UnityEngine.AnimationModule").GetType("UnityEngine.Animator", true)!;
             harness.Patch(animator.GetMethod("StringToHash", Static),
                 prefix: new HarmonyMethod(typeof(Program), nameof(AnimationHash)));
+            PowerPatchChecks(plugin, harness);
             // Suppress native UI bodies only. Dispatch and access go through the
             // production merged DLL and original unmodified game metadata in Mono.
             harness.Patch(close, prefix: new HarmonyMethod(typeof(Program), nameof(RecordClose)));
@@ -297,6 +338,8 @@ internal static class Program
                 prefix: new HarmonyMethod(typeof(Program), nameof(RecordText)));
             harness.Patch(typeof(Localization).GetProperty("instance", Static)!.GetMethod,
                 prefix: new HarmonyMethod(typeof(Program), nameof(UseFixtureLocalization)));
+            harness.Patch(typeof(Localization).GetMethod("GetBoundKeyString", Instance),
+                prefix: new HarmonyMethod(typeof(Program), nameof(ReadKeyLabel)));
             harness.Patch(typeof(Application).GetProperty("persistentDataPath", Static)!.GetMethod,
                 prefix: new HarmonyMethod(typeof(Program), nameof(FixtureDataPath)));
             harness.Patch(typeof(GameObject).GetMethod("SetActive"),
@@ -350,6 +393,16 @@ internal static class Program
             typeof(Localization).GetField("m_stringBuilder", Instance)!.SetValue(FixtureLocalization, new StringBuilder());
             typeof(Localization).GetField("m_endChars", Instance)!.SetValue(FixtureLocalization, " (){}[]+-!?/\\&%,.:-=<>\n".ToCharArray());
             typeof(Localization).GetField("m_cache", Instance)!.SetValue(FixtureLocalization, new LRUCache<string>(100));
+
+            MethodInfo hint = plugin.GetType("BossRules.ForsakenPowerSelectionRuntime", true)!.GetMethod("GetCachedHintText", Static)!;
+            string Hint(string path) => (string)hint.Invoke(null, new object[] { path })!;
+            BoundPowerKey = "F";
+            string initial = Hint("<Keyboard>/f");
+            int lookups = KeyLookups;
+            Check(initial == (language == "English" ? "Hold [F] to select" : "[F] 길게 눌러 선택"), language + ": hold hint");
+            Check(Hint("<Keyboard>/f") == initial && KeyLookups == lookups, "HUD reuses stable binding label");
+            BoundPowerKey = "P";
+            Check(Hint("<Keyboard>/p") == initial.Replace("[F]", "[P]"), language + ": HUD follows rebound power");
 
             SE_Stats stats = (SE_Stats)FormatterServices.GetUninitializedObject(typeof(SE_Stats));
             stats.m_name = "Duplicate power name";

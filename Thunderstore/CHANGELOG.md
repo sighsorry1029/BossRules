@@ -1,3 +1,10 @@
+## 1.1.11
+
+- Use Valheim's Forsaken Power key (`F` by default) for both actions. When remote selection is available, tap to activate on release or hold for 0.33 seconds to open the menu. Release the key and left-click a power to equip it without resetting the cooldown.
+- Rebind the key in Valheim's controls. The old BossRules shortcut (`K` by default) no longer applies. Controller activation is unchanged.
+- Avoid repeated searches for DataForge files when DataForge is absent.
+- Update the host or dedicated server and all clients together.
+
 ## 1.1.10
 
 - Speed up repeat altar reference scans on hosts and dedicated servers. BossRules can skip unloaded vanilla locations where an earlier scan found no offering bowls or item stands. It still checks known altars, loaded locations, custom locations and the Queen's room.

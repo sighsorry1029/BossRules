@@ -31,7 +31,7 @@ internal static class BossRulesLocalization
                 "{name} despawn canceled.",
             [MessageBossTamedPressureKey] =
                 "Tamed creatures near a boss are weakened.",
-            [MessageForsakenPowerOpenKey] = "Choose power",
+            [MessageForsakenPowerOpenKey] = "Hold {key} to select",
             [MessageForsakenPowerMenuKey] = "Forsaken Powers",
             [MessageForsakenPowerControlsKey] = "LMB: select\n{key} / RMB / Esc: close",
             [MessageForsakenPowerSelectedKey] = "Forsaken Power: {name}",

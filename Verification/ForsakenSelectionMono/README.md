@@ -1,5 +1,21 @@
 # Forsaken Power radial selection verification
 
+## Shared Forsaken Power input
+
+Checked against the installed Valheim 1.0.32 Windows client, Steam build 27032906.
+The keyboard action is `GP` (default **F**). BossRules defers its button-down
+inside the original `Player.Update` input gate. A release before 0.33 seconds
+allows the existing `StartGuardianPower` call. At or beyond the threshold,
+`LateUpdate` opens the menu and release leaves it open. A new left-click
+selects on mouse-up. The old BossRules shortcut setting is ignored.
+
+An unavailable menu, no unlocked powers, build mode or disabled remote selection
+leaves the original press behavior in place. A canceled or failed hold never
+replays the press. The controller branch, HUD touch handler and other calls to
+`StartGuardianPower` use the original game paths.
+
+## Historical baseline
+
 2026-10-08. Baseline main `1ac5766c7054228e3ddbcef0bb8498d5bd1b51a3`, initially clean.
 The radial implementation and fixes below are included in the requested 1.1.5 release.
 Earlier implementation checks used 1.1.4 Debug builds without creating a Release ZIP.
@@ -114,10 +130,12 @@ python Verification/BootstrapScan/run_mono.py `
 ```
 
 The runner executes the actual merged plugin in the installed game's Mono with
-original DLLs. Its 96 checks cover immediate opening, persistence after key release, a second
-press closing, mouse-up confirmation, ignoring opening-frame/pre-existing clicks,
-short complete clicks, duplicate confirmation, cancellation winning over selection,
-held-key blocking and a fresh press after cancellation.
+original DLLs. It checks taps, holds, a release exactly at the threshold, lost
+input, cancellation, repeated presses, mouse-up selection and ignored opening
+clicks. It binds the transpiler to the original Player.Update and checks the
+native activation and controller paths, plus fallback for missing, ambiguous
+or changed input branches. English and Korean hints use a fixture for the
+game's key label to exercise rebinding without a keyboard device.
 The common eligibility gate is exercised with synthetic booleans; this does not
 simulate each actual Unity GUI or input device.
 The additional description checks verify the original public virtual tooltip API
@@ -138,7 +156,7 @@ custom overrides, unmatched/interior text, whole-prefix boundaries, introduction
 results and nonnumeric effects. The constructor and layout rendering are covered
 only by focused asset/code inspection, not by these managed checks.
 
-Managed contract probes bind both new Harmony patches to the original game,
+Managed contract probes bind the radial Harmony patches to the original game,
 exercise explicit root-interface dispatch, access the original private highlighter
 field, invoke the cached private close delegate and check conditional input delegate
 restoration. Native UI method bodies are suppressed in these probes. Animation hash
@@ -188,10 +206,11 @@ was performed for this release.
 
 ## Remaining actual-game checks
 
-1. Restart the game and enter a world without ever opening vanilla G/T. Open directly
-   with the BossRules shortcut; repeat after logout/rejoin creates a new HUD.
-   With 0, 1 and several personally unlocked powers, open with one press, release
-   the key/chord modifiers, and select with a left-click; verify
+1. Restart the game and enter a world without ever opening vanilla G/T.
+   Check vanilla behavior without unlocks. With one or more unlocked powers,
+   tap the Forsaken Power key to activate once on release. Hold for 0.33 seconds
+   to open even during cooldown, release and left-click. Repeat after rejoining.
+   Verify
    icons/names, selected power, unchanged active effect/cooldown and no accidental
    selection when clicking in the 24-pixel center dead zone.
    Verify the same powers in English/Korean: center-only names, no introductory lore,
@@ -199,8 +218,9 @@ was performed for this release.
    SailingPower attribute is configured. Check long modded effect lists
    and UI scaling at multiple resolutions; center/close must hide the description
    and repeated hover must reuse one panel without blocking selection input.
-2. While open, exercise the shortcut again, Escape, right-click, chat/inventory/map, focus loss,
-   death/teleport/sleep, component disable, feature off, shortcut change and logout.
+2. During a hold and while open, exercise the power key again, Escape, right-click,
+   chat/inventory/map, focus loss, death/teleport/sleep, component disable, feature
+   off, rebinding (including mouse buttons) and logout.
    Verify the mouse/camera recover and no action occurs until a fresh press.
 3. Repeat open/close, then use vanilla G/T and last-used actions, including rebound
    keys and radial animation/back-button settings. Verify native highlights remain

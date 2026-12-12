@@ -4,7 +4,7 @@ Choose Forsaken Powers away from the Sacrificial Stones, customize boss altars, 
 
 ![Forsaken Power radial menu with effects beside the highlighted icon](https://i.ibb.co/LdtFvGDQ/Screenshot-2026-10-08-182508.png)
 
-Press **K**, point at a power to see its effects, then left-click to equip it. Switching preserves your cooldown.
+Tap the Forsaken Power key (**F** by default) to activate your power on release. Hold it for **0.33 seconds** to open the menu. Release the key, point at a power to see its effects, then left-click to equip it. Switching preserves your cooldown.
 
 ![Eikthyr despawn countdown](https://i.ibb.co/C3tz6LBW/eikthyrdespawn.gif)
 
@@ -20,7 +20,7 @@ When refunds are enabled, a despawn returns the offering to its altar, even in a
 
 ## Boss stones and powers
 
-Hang a trophy at the Sacrificial Stones to unlock its power for everyone present. Each player sees their own unlocked trophies. You can rebind the menu key or hide its HUD hint.
+Hang a trophy at the Sacrificial Stones to unlock its power for everyone present. Each player sees their own unlocked trophies. Rebind the Forsaken Power key in Valheim’s controls or hide the hint in BossRules.
 
 All seven powers are rebalanced. Servers can tune their effects, duration and cooldown, and how much adrenaline activation grants.
 

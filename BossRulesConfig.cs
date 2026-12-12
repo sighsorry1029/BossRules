@@ -15,23 +15,15 @@ internal static class BossRulesConfig
     private static ConfigEntry<float> _guardianPowerActivationAdrenaline = null!;
     private static ConfigEntry<BossRulesPlugin.Toggle> _perPlayerBossStones = null!;
     private static ConfigEntry<BossRulesPlugin.Toggle> _remoteForsakenPowerSelection = null!;
-    private static ConfigEntry<KeyboardShortcut> _rotateForsakenPowerShortcut = null!;
     private static ConfigEntry<BossRulesPlugin.Toggle> _showForsakenPowerShortcutHint = null!;
 
     internal static void Bind(BossRulesPlugin plugin)
     {
-        _rotateForsakenPowerShortcut = plugin.BindConfigEntry(
-            "2 - Forsaken & Altars",
-            "Rotate Forsaken Power Shortcut",
-            new KeyboardShortcut(KeyCode.K),
-            "Press once to open the Forsaken Power radial, then left-click a power to select it. Press the shortcut again, Escape, or right-click to cancel; a center click also cancels. The menu stays open after releasing the shortcut. Vanilla radial shortcuts take priority. This setting is client-side only; the legacy setting name is retained to preserve saved bindings.",
-            synchronizedSetting: false,
-            configManagerOrder: 600);
         _showForsakenPowerShortcutHint = plugin.BindConfigEntry(
             "2 - Forsaken & Altars",
             "Show Forsaken Power Shortcut Hint",
             BossRulesPlugin.Toggle.On,
-            "Show shortcut and selection-control hints below the Forsaken Power HUD icon. Turning this off keeps the shortcut, radial selection and radial effect descriptions enabled. This setting is client-side only.",
+            "Show the hold and selection controls below the Forsaken Power icon. Hiding this client-side hint keeps the radial menu and effect descriptions enabled.",
             synchronizedSetting: false,
             configManagerOrder: 590);
         _enableAltarRules = plugin.BindConfigEntry(
@@ -87,7 +79,7 @@ internal static class BossRulesConfig
             "2 - Forsaken & Altars",
             "Remote Forsaken Power Selection",
             BossRulesPlugin.Toggle.On,
-            "If on, players can select Forsaken Powers they have unlocked through per-player boss stones from a radial menu without returning to the Start Temple.",
+            "Hold the game's Forsaken Power key for 0.33 seconds to choose an unlocked power, then left-click to equip it. Tap to activate the current power. Press the key again, right-click or press Escape to close.",
             synchronizedSetting: true,
             configManagerOrder: 500);
         _enableDespawnRules = plugin.BindConfigEntry(
@@ -124,9 +116,6 @@ internal static class BossRulesConfig
     internal static bool IsPerPlayerBossStonesEnabled() => _perPlayerBossStones?.Value != BossRulesPlugin.Toggle.Off;
 
     internal static bool IsRemoteForsakenPowerSelectionEnabled() => _remoteForsakenPowerSelection?.Value != BossRulesPlugin.Toggle.Off;
-
-    internal static KeyboardShortcut GetRotateForsakenPowerShortcut() =>
-        _rotateForsakenPowerShortcut?.Value ?? default;
 
     internal static bool ShouldShowForsakenPowerShortcutHint() =>
         _showForsakenPowerShortcutHint?.Value != BossRulesPlugin.Toggle.Off;

@@ -1,7 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
-using BepInEx.Configuration;
 using TMPro;
 using UnityEngine;
 
@@ -9,6 +7,8 @@ namespace BossRules;
 
 internal static class ForsakenPowerSelectionRuntime
 {
+    internal const string PowerButton = "GP";
+    internal static bool InputEnabled { get; set; }
     private const float GuardianPowerHintOffsetDown = 16f;
 
     private static readonly Dictionary<string, int> GuardianPowerOrder = new(StringComparer.OrdinalIgnoreCase)
@@ -34,10 +34,11 @@ internal static class ForsakenPowerSelectionRuntime
     private static bool _unlockedGuardianPowersDirty = true;
     private static int _cachedUnlockedGuardianPowersObjectDbInstanceId;
     private static readonly ForsakenPowerShortcutInput ShortcutInput = new();
-    private static KeyboardShortcut _pressedShortcut;
     private static Player? _pressedPlayer;
     private static Hud? _pressedHud;
-    private static KeyboardShortcut _cachedHintShortcut;
+    private static string? _pressedBinding;
+    private static int _lastPowerInputFrame;
+    private static string? _cachedHintBinding;
     private static string _cachedHintLabel = "";
     private static bool _cachedHintRadialOpen;
     private static string _cachedHintText = "";
@@ -49,46 +50,83 @@ internal static class ForsakenPowerSelectionRuntime
 
     internal static void Shutdown()
     {
+        InputEnabled = false;
         CancelInput();
-        ShortcutInput.Reset();
         DestroyGuardianPowerHint();
         CachedUnlockedGuardianPowers.Clear();
         _cachedUnlockedGuardianPowersPlayerInstanceId = 0;
         _cachedUnlockedGuardianPowersObjectDbInstanceId = 0;
         _unlockedGuardianPowersDirty = true;
-        _cachedHintShortcut = default;
+        _cachedHintBinding = null;
         _cachedHintLabel = "";
         _cachedHintText = "";
     }
 
+    private static string? PowerBinding => ZInput.instance?.GetButtonDef(PowerButton)?.GetActionPath();
+
+    // Called only at the original GP check in Player.Update. Returning true lets
+    // vanilla start the power, including its action, cooldown and animation checks.
+    internal static bool ReadPowerButton(Player player)
+    {
+        bool down = ZInput.GetButtonDown(PowerButton);
+        if (ShortcutInput.IsIdle && !down) return false;
+        if (!InputEnabled || player != Player.m_localPlayer) return down;
+        if (ShortcutInput.IsOpen) return false;
+
+        Hud? hud = Hud.instance;
+        if (ShortcutInput.IsIdle)
+        {
+            string? binding = PowerBinding;
+            if (string.IsNullOrEmpty(binding) || !CanUseSelection(player, hud) ||
+                player.InPlaceMode() || hud!.m_radialMenu == null || ZInput.IsExclusiveGamepadActive())
+                return down;
+
+            // A previously empty hint cache must not hide a newly granted power.
+            if (CachedUnlockedGuardianPowers.Count == 0) InvalidateGuardianPowerCache();
+            if (GetCachedUnlockedGuardianPowers(player).Count == 0) return down;
+
+            _pressedPlayer = player;
+            _pressedHud = hud;
+            _pressedBinding = binding;
+        }
+        else if (!CanContinueInput(player, hud))
+        {
+            CancelInput();
+            return false;
+        }
+
+        _lastPowerInputFrame = Time.frameCount;
+        bool activate = ShortcutInput.ReadPower(down, ZInput.GetButton(PowerButton),
+            ZInput.GetButtonUp(PowerButton), Time.unscaledTimeAsDouble);
+        if (ShortcutInput.IsIdle) ClearPress();
+        return activate;
+    }
+
+    private static bool CanContinueInput(Player? player, Hud? hud) =>
+        player == _pressedPlayer && hud == _pressedHud && PowerBinding == _pressedBinding &&
+        CanUseSelection(player, hud) && !player!.InPlaceMode() &&
+        !Input.GetKeyDown(KeyCode.Escape) && !ZInput.IsExclusiveGamepadActive() &&
+        !ZInput.GetButton("OpenRadial") && !ZInput.GetButton("OpenEmote") &&
+        !ZInput.GetButtonDown("JoyRadial");
+
     internal static void UpdateInput()
     {
         ForsakenPowerRadial.PollLifetime();
+        if (ShortcutInput.IsIdle) return;
+
         Player? player = Player.m_localPlayer;
         Hud? hud = Hud.instance;
-        KeyboardShortcut configured = BossRulesConfig.GetRotateForsakenPowerShortcut();
-        if (ShortcutInput.IsIdle)
-        {
-            _pressedShortcut = configured;
-            _pressedPlayer = player;
-            _pressedHud = hud;
-        }
-
-        KeyCode key = _pressedShortcut.MainKey;
-        bool held = key != KeyCode.None && Input.GetKey(key);
-        // Modifiers qualify a new shortcut press; releasing them never closes an
-        // already open menu. Keep the captured binding until this session ends.
-        bool down = key != KeyCode.None && Input.GetKeyDown(key) && _pressedShortcut.Modifiers.All(Input.GetKey);
-        if (ShortcutInput.IsIdle && !down) return;
-        bool allowed = CanUseSelection(player, hud) && player == _pressedPlayer && hud == _pressedHud &&
-                       configured.Equals(_pressedShortcut) &&
-                       !Input.GetKeyDown(KeyCode.Escape) && !Input.GetMouseButtonUp(1) &&
-                       !ZInput.GetButton("OpenRadial") && !ZInput.GetButton("OpenEmote") &&
-                       !ZInput.GetButtonDown("JoyRadial") && !ZInput.IsExclusiveGamepadActive() &&
-                       (!ShortcutInput.IsOpen || ForsakenPowerRadial.IsOpen);
-
-        ForsakenPowerShortcutInput.Action action = ShortcutInput.Step(allowed, down, held,
-            Input.GetMouseButtonDown(0), Input.GetMouseButtonUp(0));
+        // When vanilla skips its GP check (e.g. chat gained focus), discard the
+        // press. Once open, the menu itself suppresses that check.
+        bool allowed = (ShortcutInput.IsOpen ? ForsakenPowerRadial.IsOpen : _lastPowerInputFrame == Time.frameCount) &&
+                       CanContinueInput(player, hud);
+        // A mouse-bound GP must not steal the selection click or close the
+        // menu on release of the button that opened it.
+        bool cancel = (ZInput.GetButtonDown(PowerButton) &&
+                       _pressedBinding?.EndsWith("/leftButton", StringComparison.OrdinalIgnoreCase) != true) ||
+                      (Input.GetMouseButtonUp(1) &&
+                       _pressedBinding?.EndsWith("/rightButton", StringComparison.OrdinalIgnoreCase) != true);
+        var action = ShortcutInput.UpdateMenu(allowed, cancel, Input.GetMouseButtonDown(0), Input.GetMouseButtonUp(0));
         switch (action)
         {
             case ForsakenPowerShortcutInput.Action.Open:
@@ -112,19 +150,21 @@ internal static class ForsakenPowerSelectionRuntime
                 break;
         }
         ForsakenPowerRadial.UpdateDescription();
-        if (ShortcutInput.IsIdle)
-        {
-            _pressedPlayer = null;
-            _pressedHud = null;
-        }
+        if (ShortcutInput.IsIdle) ClearPress();
+    }
+
+    private static void ClearPress()
+    {
+        _pressedPlayer = null;
+        _pressedHud = null;
+        _pressedBinding = null;
     }
 
     internal static void CancelInput()
     {
-        ShortcutInput.Cancel();
+        ShortcutInput.Reset();
         ForsakenPowerRadial.Close();
-        _pressedPlayer = null;
-        _pressedHud = null;
+        ClearPress();
     }
 
     internal static bool TrySelectPower(Player player, string power)
@@ -155,8 +195,8 @@ internal static class ForsakenPowerSelectionRuntime
             return;
         }
 
-        bool shouldShow = ShouldShowHudHint(hud, player);
-        if (!shouldShow)
+        string? binding = ShouldShowHudHint(hud, player) ? PowerBinding : null;
+        if (string.IsNullOrEmpty(binding))
         {
             HideGuardianPowerHint(hud);
             return;
@@ -169,7 +209,7 @@ internal static class ForsakenPowerSelectionRuntime
         }
 
         ApplyGuardianPowerHintLayout(hud, hintText);
-        string hint = GetCachedHintText();
+        string hint = GetCachedHintText(binding!);
         if (!string.Equals(hintText.text, hint, StringComparison.Ordinal))
         {
             hintText.text = hint;
@@ -269,11 +309,9 @@ internal static class ForsakenPowerSelectionRuntime
             return false;
         }
 
-        KeyboardShortcut shortcut = BossRulesConfig.GetRotateForsakenPowerShortcut();
-        if (!BossRulesConfig.IsRemoteForsakenPowerSelectionEnabled() ||
-            player == null ||
-            player != Player.m_localPlayer ||
-            shortcut.MainKey == KeyCode.None ||
+        if (!InputEnabled || !PlayerGuardianPowerInputPatch.Installed ||
+            !BossRulesConfig.IsRemoteForsakenPowerSelectionEnabled() ||
+            player == null || player != Player.m_localPlayer ||
             hud.m_gpRoot == null ||
             !hud.m_gpRoot.gameObject.activeSelf)
         {
@@ -344,117 +382,87 @@ internal static class ForsakenPowerSelectionRuntime
         hintRect.sizeDelta = new Vector2(Mathf.Max(iconRect.rect.width + 72f, 128f), hintRect.sizeDelta.y);
     }
 
-    private static string GetCachedHintText()
+    private static string GetCachedHintText(string binding)
     {
-        KeyboardShortcut shortcut = BossRulesConfig.GetRotateForsakenPowerShortcut();
         bool radialOpen = ForsakenPowerRadial.IsOpen;
         string label = BossRulesLocalization.Text(radialOpen
             ? BossRulesLocalization.MessageForsakenPowerControlsKey
             : BossRulesLocalization.MessageForsakenPowerOpenKey);
-        if (_cachedHintText.Length == 0 ||
-            !_cachedHintShortcut.Equals(shortcut) ||
-            _cachedHintRadialOpen != radialOpen ||
-            !string.Equals(_cachedHintLabel, label, StringComparison.Ordinal))
+        if (_cachedHintText.Length == 0 || _cachedHintBinding != binding ||
+            _cachedHintRadialOpen != radialOpen || _cachedHintLabel != label)
         {
-            _cachedHintShortcut = shortcut;
+            _cachedHintBinding = binding;
             _cachedHintRadialOpen = radialOpen;
             _cachedHintLabel = label;
-            string keyLabel = $"[{GetShortcutLabel(shortcut)}]";
-            _cachedHintText = radialOpen ? label.Replace("{key}", keyLabel) : $"{keyLabel} {label}";
+            string key = Localization.instance != null
+                ? Localization.instance.GetBoundKeyString(PowerButton, true)
+                : ZInput.instance.GetBoundKeyString(PowerButton, true);
+            string keyLabel = $"[{key}]";
+            _cachedHintText = label.Contains("{key}") ? label.Replace("{key}", keyLabel) : $"{keyLabel} {label}";
         }
-
         return _cachedHintText;
     }
-
-    private static string GetShortcutLabel(KeyboardShortcut shortcut)
-    {
-        List<string> keys = shortcut.Modifiers.Select(GetKeyLabel).ToList();
-        if (shortcut.MainKey != KeyCode.None)
-        {
-            keys.Add(GetKeyLabel(shortcut.MainKey));
-        }
-
-        return string.Join("+", keys.Where(label => label.Length > 0));
-    }
-
-    private static string GetKeyLabel(KeyCode keyCode)
-    {
-        return keyCode switch
-        {
-            KeyCode.LeftControl => "Ctrl",
-            KeyCode.RightControl => "Ctrl",
-            KeyCode.LeftShift => "Shift",
-            KeyCode.RightShift => "Shift",
-            KeyCode.LeftAlt => "Alt",
-            KeyCode.RightAlt => "Alt",
-            KeyCode.Alpha0 => "0",
-            KeyCode.Alpha1 => "1",
-            KeyCode.Alpha2 => "2",
-            KeyCode.Alpha3 => "3",
-            KeyCode.Alpha4 => "4",
-            KeyCode.Alpha5 => "5",
-            KeyCode.Alpha6 => "6",
-            KeyCode.Alpha7 => "7",
-            KeyCode.Alpha8 => "8",
-            KeyCode.Alpha9 => "9",
-            _ => keyCode.ToString()
-        };
-    }
-
 }
 
-// The shortcut toggles the menu; it never selects a power on release. A mouse
-// click must begin after opening, so the opening press cannot also confirm.
+// ReadPower runs inside vanilla's input gate. Menu actions run in LateUpdate,
+// after the native radial has sampled the pointer.
 internal sealed class ForsakenPowerShortcutInput
 {
+    private const double HoldSeconds = 0.33;
     internal enum Action { None, Open, Commit, Cancel }
-    private enum Phase { Idle, Open, WaitForRelease }
+    private enum Phase { Idle, Pressed, Opening, Open }
     private Phase _phase;
+    private double _openAt;
     private bool _confirmPressed;
     internal bool IsIdle => _phase == Phase.Idle;
     internal bool IsOpen => _phase == Phase.Open;
 
-    internal Action Step(bool allowed, bool down, bool held, bool confirmDown, bool confirmUp)
+    internal bool ReadPower(bool down, bool held, bool released, double now)
     {
-        if (_phase == Phase.WaitForRelease)
+        if (IsIdle && down)
         {
-            if (!held) _phase = Phase.Idle;
-            return Action.None;
+            _phase = Phase.Pressed;
+            _openAt = now + HoldSeconds;
         }
-        if (!allowed)
+        if (_phase != Phase.Pressed) return false;
+        if (!held && !released)
         {
-            bool active = _phase != Phase.Idle;
-            _phase = held ? Phase.WaitForRelease : Phase.Idle;
-            _confirmPressed = false;
-            return active ? Action.Cancel : Action.None;
+            Reset(); // Lost input is not a tap.
+            return false;
         }
-        if (_phase == Phase.Idle)
+        if (now >= _openAt)
         {
-            if (down)
-            {
-                _phase = Phase.Open;
-                _confirmPressed = false;
-                return Action.Open;
-            }
-            return Action.None;
+            _phase = Phase.Opening;
+            return false;
         }
-        if (down)
+        if (!released) return false;
+        Reset();
+        return true;
+    }
+
+    internal Action UpdateMenu(bool allowed, bool cancel, bool confirmDown, bool confirmUp)
+    {
+        if (IsIdle) return Action.None;
+        if (!allowed || (IsOpen && cancel))
         {
-            Cancel();
+            Reset();
             return Action.Cancel;
         }
+        if (_phase == Phase.Opening)
+        {
+            _phase = Phase.Open;
+            return Action.Open;
+        }
+        if (!IsOpen) return Action.None;
         if (confirmDown) _confirmPressed = true;
-        // Native mouse radial interaction also confirms on mouse-up. Keeping the
-        // menu open through mouse-down prevents that click becoming a held attack.
+        // A click must start after opening and finish before control returns to the player.
         if (confirmUp && _confirmPressed)
         {
-            _phase = held ? Phase.WaitForRelease : Phase.Idle;
-            _confirmPressed = false;
+            Reset();
             return Action.Commit;
         }
         return Action.None;
     }
 
-    internal void Cancel() { _phase = Phase.WaitForRelease; _confirmPressed = false; }
     internal void Reset() { _phase = Phase.Idle; _confirmPressed = false; }
 }

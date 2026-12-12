@@ -1,12 +1,14 @@
 using System;
 using System.Reflection;
+using BepInEx.Bootstrap;
 using UnityEngine;
 
 namespace BossRules;
 
 internal static class DataForgeStatusEffectBridge
 {
-    private const string ApiTypeName = "DataForge.DataForgeStatusEffectOwnership, DataForge";
+    private const string PluginGuid = "sighsorry.DataForge";
+    private const string ApiTypeName = "DataForge.DataForgeStatusEffectOwnership";
     private const float ResolveRetrySeconds = 2f;
 
     private static MethodInfo? HasActiveStatusEffectOverrideMethod;
@@ -132,7 +134,13 @@ internal static class DataForgeStatusEffectBridge
     {
         try
         {
-            Type? apiType = Type.GetType(ApiTypeName, throwOnError: false);
+            // Avoid triggering BepInEx's recursive DLL search when DataForge is absent.
+            if (!Chainloader.PluginInfos.TryGetValue(PluginGuid, out var plugin) || plugin.Instance == null)
+            {
+                return;
+            }
+
+            Type? apiType = plugin.Instance.GetType().Assembly.GetType(ApiTypeName, throwOnError: false);
             if (apiType == null)
             {
                 return;
