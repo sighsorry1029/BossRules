@@ -1,5 +1,25 @@
 # Altar loading verification
 
+## Valheim 1.0.32
+
+Run the commands below with either the original client or dedicated server as
+the first argument to `run_mono.py`. The fixture uses the MWL manifest without
+loading its bundles. It runs the merged plugin's selection, fingerprint and file
+I/O code in a temporary directory. Most scans use synthetic YAML. A separate
+failed-load case exercises the production release loop.
+
+The checks cover repeated world loads with a Harmony postfix on the same
+loader method as Jötunn, plugin GUID and module changes, location changes,
+missing or damaged files, failed captures, MWL exclusions, explicit full
+export and server authority. The postfix checks the cache decision only.
+It does not reproduce Jötunn's asset replacement callbacks.
+
+For a local game check, run `GameTest/Run.ps1 -Mode Pair -Dll bin/Debug/BossRules.dll`
+twice with the same build. Enable Debug disk logging on the isolated server
+to see `Altar reference is current. Skipped location prefab loading.` on reuse.
+The remote client should receive the synced settings without generating its own
+reference. A local world (`-Mode Client`) should generate one.
+
 ## Valheim 1.0.30
 
 On the Windows x64 client (26870846) and dedicated server (26870897), the

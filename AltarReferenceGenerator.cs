@@ -12,6 +12,7 @@ using YamlDotNet.Core;
 using YamlDotNet.Core.Events;
 using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.NamingConventions;
+using ScanTarget = (ZoneSystem.ZoneLocation Location, string Name);
 
 namespace BossRules;
 
@@ -192,7 +193,8 @@ internal static class AltarReferenceGenerator
                 return;
             }
 
-            if (excludedAssets != null && !CanWritePartialReference(BossRulesPlugin.AltarReferenceYamlFilePath))
+            string path = BossRulesPlugin.AltarReferenceYamlFilePath;
+            if (excludedAssets != null && !CanWritePartialReference(path))
             {
                 BossRulesPlugin.BossRulesLogger.LogInfo(
                     "Preserved the existing full altar reference. Automatic MWL scanning is restricted; " +
@@ -201,13 +203,23 @@ internal static class AltarReferenceGenerator
                 return;
             }
 
-            if (!IsQueenDungeonReferenceDataReady())
+            List<ScanTarget> targets = GetScanTargets(ZoneSystem.instance.m_locations, excludedAssets);
+            if (!IsQueenDungeonReferenceDataReady(targets))
             {
                 _nextAutoRefreshAttemptAt = now + AutoRefreshIdleRetryDelaySeconds;
                 return;
             }
 
-            string content = BuildReferenceConfigurationContent(out int entryCount, excludedAssets, reuse: true);
+            bool partial = excludedAssets != null;
+            string? inputs = GetReferenceInputs(targets, partial);
+            if (IsReferenceCurrent(path, inputs))
+            {
+                _autoRefreshDone = true;
+                BossRulesPlugin.BossRulesLogger.LogDebug("Altar reference is current. Skipped location prefab loading.");
+                return;
+            }
+
+            string content = BuildReferenceConfigurationContent(out int entryCount, targets, partial);
             if (_queenDungeonReferenceCaptureFailed)
             {
                 _nextAutoRefreshAttemptAt = now + AutoRefreshRetryDelaySeconds;
@@ -220,8 +232,15 @@ internal static class AltarReferenceGenerator
                 return;
             }
 
-            WriteReferenceConfigurationFile(content);
+            WriteReferenceConfigurationFile(path, content, inputs);
             _autoRefreshDone = true;
+        }
+        catch (InvalidDataException ex)
+        {
+            // A broken mod asset must not cause another expensive full scan every few seconds.
+            _autoRefreshDone = true;
+            BossRulesPlugin.BossRulesLogger.LogWarning(
+                $"Altar reference scan incomplete. {ex.Message} Existing file preserved. Retry with bossrules:reference altar.");
         }
         catch (Exception ex)
         {
@@ -290,20 +309,27 @@ internal static class AltarReferenceGenerator
 
         try
         {
-            if (ZoneSystem.instance?.m_locations is not { Count: > 0 } || !IsQueenDungeonReferenceDataReady())
+            if (ZoneSystem.instance?.m_locations is not { Count: > 0 } locations)
+            {
+                return "Location and dungeon data are not ready. Try again after the world has loaded.";
+            }
+
+            List<ScanTarget> targets = GetScanTargets(locations, excludedAssets: null);
+            if (!IsQueenDungeonReferenceDataReady(targets))
             {
                 return "Location and dungeon data are not ready. Try again after the world has loaded.";
             }
 
             BossRulesPlugin.BossRulesLogger.LogWarning(
                 "Full altar reference scan requested, including MWL interiors. This can pause the game/server and use substantial memory.");
-            string content = BuildReferenceConfigurationContent(out int entryCount, excludedAssets: null, reuse: false);
+            string? inputs = GetReferenceInputs(targets, partial: false);
+            string content = BuildReferenceConfigurationContent(out int entryCount, targets, partial: false);
             if (_queenDungeonReferenceCaptureFailed || entryCount == 0)
             {
                 return "Altar reference capture is incomplete; the existing file was preserved.";
             }
 
-            WriteReferenceConfigurationFile(content);
+            WriteReferenceConfigurationFile(BossRulesPlugin.AltarReferenceYamlFilePath, content, inputs);
             _autoRefreshDone = true;
             return $"Full altar reference ready: {entryCount} entries at {BossRulesPlugin.AltarReferenceYamlFilePath}.";
         }
@@ -329,17 +355,16 @@ internal static class AltarReferenceGenerator
         return $"{exception.GetType().Name}: {exception.Message}.";
     }
 
-    private static string BuildReferenceConfigurationContent(out int entryCount, HashSet<AssetID>? excludedAssets, bool reuse)
+    private static string BuildReferenceConfigurationContent(out int entryCount, List<ScanTarget> targets, bool partial)
     {
         _queenDungeonReferenceDefinition = null;
         _queenDungeonReferenceCaptureAttempted = false;
         _queenDungeonReferenceCaptureFailed = false;
-        EmptyLocations? empty = EmptyLocations.Open(reuse);
-        List<AltarReferenceEntry> entries = CaptureReferenceEntries(excludedAssets, empty);
+        List<AltarReferenceEntry> entries = CaptureReferenceEntries(targets);
         entryCount = entries.Count;
 
         StringBuilder builder = new();
-        if (excludedAssets != null)
+        if (partial)
         {
             builder.AppendLine(PartialReferenceHeader);
             builder.AppendLine("# MWL location interiors were not scanned automatically. Configured altar overrides still apply.");
@@ -348,13 +373,9 @@ internal static class AltarReferenceGenerator
         builder.AppendLine("# BossRules altar reference");
         builder.AppendLine("# Generated from loaded ZoneSystem location prefabs and supported nested dungeon rooms.");
         builder.AppendLine("# Copy rows to BossRules.altar.yml to override.");
-        builder.AppendLine("# This file is overwritten automatically.");
+        builder.AppendLine("# Refreshes when the game, plugins or locations change. Run bossrules:reference altar to force a full scan.");
         builder.Append(SerializeReferenceEntries(entries));
-        string content = builder.ToString();
-        // A failed YAML write cannot validate a different file because the stamp includes the output.
-        if (entryCount > 0 && !_queenDungeonReferenceCaptureFailed)
-            empty?.Save(content);
-        return content;
+        return builder.ToString();
     }
 
     private static string SerializeReferenceEntries(IReadOnlyList<AltarReferenceEntry> entries)
@@ -423,22 +444,38 @@ internal static class AltarReferenceGenerator
             .Replace("\"", "\\\"");
     }
 
-    private static List<AltarReferenceEntry> CaptureReferenceEntries(HashSet<AssetID>? excludedAssets, EmptyLocations? empty)
+    private static List<ScanTarget> GetScanTargets(List<ZoneSystem.ZoneLocation> locations, HashSet<AssetID>? excludedAssets)
+    {
+        List<ScanTarget> targets = new();
+        HashSet<string> names = new(StringComparer.OrdinalIgnoreCase);
+        foreach (ZoneSystem.ZoneLocation location in locations)
+        {
+            // MWL exclusions must precede even the loader's validity and name queries.
+            if (location == null || excludedAssets?.Contains(location.m_prefab.m_assetID) == true || !location.m_prefab.IsValid)
+                continue;
+
+            string name = AltarLocationResolver.GetZoneLocationPrefabName(location);
+            if (name.Length > 0 && names.Add(name))
+                targets.Add((location, name));
+        }
+        return targets;
+    }
+
+    private static List<AltarReferenceEntry> CaptureReferenceEntries(List<ScanTarget> targets)
     {
         List<AltarReferenceEntry> entries = new();
         List<ZoneSystem.ZoneLocation> loadedLocationPrefabs = new();
-        HashSet<string> capturedPrefabs = new(StringComparer.OrdinalIgnoreCase);
         try
         {
-            foreach (ZoneSystem.ZoneLocation location in ZoneSystem.instance.m_locations)
+            foreach (var (location, name) in targets)
             {
-                if (TryCaptureReferenceEntries(
-                        location,
-                        excludedAssets,
-                        capturedPrefabs,
-                        loadedLocationPrefabs,
-                        empty,
-                        out IReadOnlyList<AltarReferenceEntry> locationEntries))
+                LoadResult result = location.m_prefab.Load();
+                loadedLocationPrefabs.Add(location);
+                GameObject? root = result == LoadResult.Succeeded ? location.m_prefab.Asset : null;
+                if (root == null)
+                    throw new InvalidDataException($"Could not load location '{name}'.");
+
+                if (TryCaptureLoadedReferenceEntries(location, name, root, out IReadOnlyList<AltarReferenceEntry> locationEntries))
                 {
                     entries.AddRange(locationEntries);
                 }
@@ -481,149 +518,13 @@ internal static class AltarReferenceGenerator
         }
     }
 
-    private static bool TryCaptureReferenceEntries(
-        ZoneSystem.ZoneLocation location,
-        HashSet<AssetID>? excludedAssets,
-        HashSet<string> capturedPrefabs,
-        ICollection<ZoneSystem.ZoneLocation> loadedLocationPrefabs,
-        EmptyLocations? empty,
-        out IReadOnlyList<AltarReferenceEntry> entries)
-    {
-        entries = Array.Empty<AltarReferenceEntry>();
-        // The manifest ID check precedes any loader access or prefab traversal.
-        if (location == null || excludedAssets?.Contains(location.m_prefab.m_assetID) == true || !location.m_prefab.IsValid)
-        {
-            return false;
-        }
-
-        string prefabName = AltarLocationResolver.GetZoneLocationPrefabName(location);
-        if (prefabName.Length == 0 || !capturedPrefabs.Add(prefabName))
-        {
-            return false;
-        }
-
-        // Live assets may have changed in place. Always revisit them, custom locations,
-        // previously positive matches and the Queen's nested room.
-        string id = location.m_prefab.m_assetID.ToString();
-        bool eligible = empty != null && !QueenDungeonAltarSupport.IsSupportedLocationPrefab(prefabName)
-            && AltarPrefabOwnerResolver.IsVanillaAssetId(id)
-            && !location.m_prefab.IsLoaded && !location.m_prefab.IsLoading;
-        if (eligible && empty!.Previous.Contains(id))
-        {
-            empty.Current.Add(id);
-            return false;
-        }
-
-        LoadResult result = location.m_prefab.Load();
-        loadedLocationPrefabs.Add(location);
-        bool found = TryCaptureLoadedReferenceEntries(location, prefabName, out entries);
-        if (eligible && !found && result == LoadResult.Succeeded && location.m_prefab.Asset != null)
-            empty!.Current.Add(id);
-
-        return found;
-    }
-
-    // Only remember confirmed empty vanilla locations. The output and owner mapping
-    // are rebuilt each time. A manual export replaces this index without reading it.
-    private sealed class EmptyLocations
-    {
-        private static string FilePath => Path.Combine(BossRulesPlugin.ConfigDirectoryPath, "cache", ".altar-empty-locations.txt");
-        private readonly string _inputs;
-        internal readonly HashSet<string> Previous = new(StringComparer.Ordinal);
-        internal readonly HashSet<string> Current = new(StringComparer.Ordinal);
-
-        private EmptyLocations(string inputs) => _inputs = inputs;
-
-        internal static EmptyLocations? Open(bool reuse)
-        {
-            try
-            {
-                // A patched asset loader may add components when an otherwise empty prefab loads.
-                if (HarmonyLib.Harmony.GetAllPatchedMethods().Any(method =>
-                        method.Module.Assembly == typeof(AssetID).Assembly))
-                    return null;
-
-                StringBuilder inputs = new("empty-v1");
-                foreach (string path in AltarPrefabOwnerResolver.GetVanillaManifestPaths())
-                {
-                    FileInfo file = new(path);
-                    inputs.AppendLine(path).AppendLine(file.Length.ToString()).AppendLine(file.LastWriteTimeUtc.Ticks.ToString());
-                }
-
-                foreach (var plugin in Chainloader.PluginInfos.OrderBy(pair => pair.Key, StringComparer.Ordinal))
-                {
-                    inputs.AppendLine(plugin.Key).AppendLine(plugin.Value.Instance.GetType().Module.ModuleVersionId.ToString());
-                }
-
-                foreach (string path in Directory.GetFiles(BepInEx.Paths.ConfigPath, "*.cfg").OrderBy(p => p, StringComparer.Ordinal))
-                {
-                    inputs.AppendLine(Path.GetFileName(path)).AppendLine(Hash(File.ReadAllText(path)));
-                }
-
-                EmptyLocations cache = new(inputs.ToString());
-                string reference = BossRulesPlugin.AltarReferenceYamlFilePath;
-                if (reuse && File.Exists(FilePath) && File.Exists(reference))
-                    cache.Read(File.ReadAllText(FilePath), File.ReadAllText(reference));
-
-                return cache;
-            }
-            catch (Exception ex)
-            {
-                BossRulesPlugin.BossRulesLogger.LogWarning($"Cannot reuse empty altar locations. Scanning normally. {ex.Message}");
-                return null;
-            }
-        }
-
-        private void Read(string stored, string reference)
-        {
-            int split = stored.IndexOf('\n');
-            if (split < 0)
-                return;
-
-            string ids = stored.Substring(split + 1);
-            if (stored.Substring(0, split) == Stamp(reference, ids))
-                Previous.UnionWith(ids.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries));
-        }
-
-        private string Stamp(string reference, string ids) => Hash(_inputs + Hash(reference) + ids);
-
-        private static string Hash(string text)
-        {
-            using SHA256 sha = SHA256.Create();
-            return Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(text)));
-        }
-
-        internal void Save(string reference)
-        {
-            try
-            {
-                string ids = string.Join("\n", Current.OrderBy(id => id, StringComparer.Ordinal));
-                string content = Stamp(reference, ids) + "\n" + ids;
-                if (File.Exists(FilePath) && File.ReadAllText(FilePath) == content)
-                    return;
-
-                Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-                File.WriteAllText(FilePath, content);
-            }
-            catch (Exception ex)
-            {
-                BossRulesPlugin.BossRulesLogger.LogWarning($"Cannot save empty altar locations. {ex.Message}");
-            }
-        }
-    }
-
     private static bool TryCaptureLoadedReferenceEntries(
         ZoneSystem.ZoneLocation location,
         string prefabName,
+        GameObject rootPrefab,
         out IReadOnlyList<AltarReferenceEntry> entries)
     {
         entries = Array.Empty<AltarReferenceEntry>();
-        GameObject? rootPrefab = location.m_prefab.Asset;
-        if (rootPrefab == null)
-        {
-            return false;
-        }
-
         List<OfferingBowl> offeringBowls = rootPrefab
             .GetComponentsInChildren<OfferingBowl>(true)
             .Where(offeringBowl => offeringBowl != null)
@@ -681,11 +582,9 @@ internal static class AltarReferenceGenerator
         return true;
     }
 
-    private static bool IsQueenDungeonReferenceDataReady()
+    private static bool IsQueenDungeonReferenceDataReady(List<ScanTarget> targets)
     {
-        bool targetLocationLoaded = ZoneSystem.instance.m_locations.Any(location =>
-            QueenDungeonAltarSupport.IsSupportedLocationPrefab(
-                AltarLocationResolver.GetZoneLocationPrefabName(location)));
+        bool targetLocationLoaded = targets.Any(target => QueenDungeonAltarSupport.IsSupportedLocationPrefab(target.Name));
         if (!targetLocationLoaded)
         {
             return true;
@@ -728,8 +627,8 @@ internal static class AltarReferenceGenerator
 
         try
         {
-            roomData.m_prefab.Load();
-            GameObject? roomPrefab = roomData.m_prefab.Asset;
+            LoadResult result = roomData.m_prefab.Load();
+            GameObject? roomPrefab = result == LoadResult.Succeeded ? roomData.m_prefab.Asset : null;
             if (roomPrefab == null)
             {
                 MarkQueenDungeonReferenceCaptureFailed(
@@ -835,16 +734,98 @@ internal static class AltarReferenceGenerator
         return Math.Abs(actual - expected) < 0.0001f;
     }
 
-    private static void WriteReferenceConfigurationFile(string content)
+    // The same targets drive both the fingerprint and the scan. Registration order
+    // matters only for duplicate names, which GetScanTargets already resolved.
+    private static string? GetReferenceInputs(List<ScanTarget> targets, bool partial)
     {
-        string path = BossRulesPlugin.AltarReferenceYamlFilePath;
-        string existing = File.Exists(path) ? File.ReadAllText(path) : "";
-        if (string.Equals(existing, content, StringComparison.Ordinal))
+        try
         {
-            return;
+            StringBuilder inputs = new("altar-reference-v1\n");
+            inputs.AppendLine(global::Version.CurrentVersion.ToString());
+            inputs.AppendLine(partial ? PartialReferenceHeader : "full");
+            foreach (var plugin in Chainloader.PluginInfos.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+            {
+                inputs.Append("plugin:").Append(plugin.Key).Append(':')
+                    .AppendLine(plugin.Value.Instance?.GetType().Module.ModuleVersionId.ToString());
+            }
+            foreach (var (location, name) in targets.OrderBy(target => target.Name, StringComparer.Ordinal))
+            {
+                inputs.Append("location:").Append(location.m_prefab.m_assetID.ToString()).Append(':').AppendLine(name);
+            }
+            return Hash(inputs.ToString());
         }
+        catch (Exception ex)
+        {
+            BossRulesPlugin.BossRulesLogger.LogWarning($"Cannot identify altar reference inputs. Scanning normally. {ex.Message}");
+            return null;
+        }
+    }
 
-        File.WriteAllText(path, content, Encoding.UTF8);
-        BossRulesPlugin.BossRulesLogger.LogInfo($"Updated altar reference configuration at {path}.");
+    private static string StampPath(string path) =>
+        Path.Combine(Path.GetDirectoryName(path)!, "cache", ".altar-reference.sha256");
+
+    private static string Hash(string text)
+    {
+        using SHA256 sha = SHA256.Create();
+        return Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(text)));
+    }
+
+    private static bool IsReferenceCurrent(string path, string? inputs)
+    {
+        if (inputs == null || !File.Exists(path))
+            return false;
+
+        try
+        {
+            string stamp = StampPath(path);
+            return File.Exists(stamp) && File.ReadAllText(stamp) == inputs + Hash(File.ReadAllText(path));
+        }
+        catch (Exception ex)
+        {
+            BossRulesPlugin.BossRulesLogger.LogWarning($"Cannot verify altar reference. Scanning normally. {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void WriteReferenceConfigurationFile(string path, string content, string? inputs)
+    {
+        if (WriteIfChanged(path, content))
+            BossRulesPlugin.BossRulesLogger.LogInfo($"Updated altar reference configuration at {path}.");
+
+        // Only commit a successful export, even when different inputs produced identical YAML.
+        if (inputs == null)
+            return;
+        try
+        {
+            string stamp = StampPath(path);
+            Directory.CreateDirectory(Path.GetDirectoryName(stamp)!);
+            WriteIfChanged(stamp, inputs + Hash(content));
+        }
+        catch (Exception ex)
+        {
+            BossRulesPlugin.BossRulesLogger.LogWarning($"Cannot save altar reference stamp. {ex.Message}");
+        }
+    }
+
+    private static bool WriteIfChanged(string path, string content)
+    {
+        bool exists = File.Exists(path);
+        if (exists && File.ReadAllText(path) == content)
+            return false;
+
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temporary, content, Encoding.UTF8);
+            if (exists)
+                File.Replace(temporary, path, null);
+            else
+                File.Move(temporary, path);
+            return true;
+        }
+        finally
+        {
+            File.Delete(temporary);
+        }
     }
 }

@@ -10,8 +10,10 @@
     <Reference Include="Mono.Cecil" HintPath="$(BepInExPath)/core/Mono.Cecil.dll" />
     <Reference Include="MonoMod.Utils" HintPath="$(BepInExPath)/core/MonoMod.Utils.dll" Private="false" />
     <Reference Include="BepInEx" HintPath="$(BepInExPath)/core/BepInEx.dll" Private="false" />
+    <Reference Include="0Harmony" HintPath="$(BepInExPath)/core/0Harmony.dll" Private="false" />
     <Reference Include="assembly_valheim" HintPath="$(CorlibPath)/assembly_valheim.dll" Private="false" />
     <Reference Include="SoftReferenceableAssets" HintPath="$(CorlibPath)/SoftReferenceableAssets.dll" Private="false" />
+    <Reference Include="UnityEngine" HintPath="$(CorlibPath)/UnityEngine.dll" Private="false" />
     <Reference Include="UnityEngine.CoreModule" HintPath="$(CorlibPath)/UnityEngine.CoreModule.dll" Private="false" />
   </ItemGroup>
 </Project>

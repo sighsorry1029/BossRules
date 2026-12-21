@@ -10,6 +10,7 @@ using System.Runtime.Remoting.Proxies;
 using System.Runtime.Serialization;
 using BepInEx;
 using BepInEx.Bootstrap;
+using HarmonyLib;
 using Mono.Cecil;
 using MonoMod.Utils;
 using SoftReferenceableAssets;
@@ -22,9 +23,13 @@ internal static class Program
     private static ZoneSystem World = null!;
     private static string ReferencePath = "";
     private static bool Server = true, Authority = true;
-    private static int Checks, Builds, Writes, ValidityQueries;
-    private static HashSet<AssetID>? LastExclusions;
-    private static bool LastReuse;
+    private static int Checks, Builds;
+    private static int ScanCount = 1;
+    private static int FailedLoads, Releases;
+    private static bool UseRealScan;
+    private static bool LastPartial;
+    private static readonly HashSet<AssetID> Queried = new();
+    private static readonly List<AssetID> Scanned = new();
     private static Type AltarRuntime = null!;
     private static bool AltarEnabled = true;
     private static int BowlScans, StandScans, Restores;
@@ -48,9 +53,8 @@ internal static class Program
         UnityEngine.Debug.unityLogger.logEnabled = false;
         CheckPrefabNames(plugin);
         Generator = plugin.GetType("BossRules.AltarReferenceGenerator", true)!;
-        CheckEmptyLocationStamp();
         World = (ZoneSystem)FormatterServices.GetUninitializedObject(typeof(ZoneSystem));
-        World.m_locations = new List<ZoneSystem.ZoneLocation> { new ZoneSystem.ZoneLocation() };
+        World.m_locations = new List<ZoneSystem.ZoneLocation> { Location("A", new AssetID(0xB055, 0, 0, 1)) };
         string manifestPath = Environment.GetEnvironmentVariable("BOSSRULES_TEST_MWL_MANIFEST")
             ?? throw new InvalidOperationException("Set BOSSRULES_TEST_MWL_MANIFEST to the installed assetBundleManifest_full.");
         var manifest = SoftReferenceableAssets.AssetBundleManifest.DeserializeFromDisk(manifestPath);
@@ -62,30 +66,47 @@ internal static class Program
         ReferencePath = Path.Combine(scratch, "reference.yml");
         typeof(Paths).GetMethod("SetExecutablePath", Static)!.Invoke(null,
             new object[] { Path.Combine(scratch, "fixture.exe"), scratch, Path.GetDirectoryName(typeof(ZoneSystem).Assembly.Location)!, Array.Empty<string>() });
+        FieldInfo loader = typeof(Runtime).GetField("s_assetLoader", Static)!;
+        object? previous = loader.GetValue(null);
+        loader.SetValue(null, new TestLoader(scan: true).GetTransparentProxy());
         try
         {
             CheckAutomaticPolicy(plugin, manifestPath, scratch, manifest!.m_assetToLocationMap.Keys.ToList());
             CheckRuntimeTraversal(plugin);
-            System.Console.WriteLine($"PASS: {Checks} altar loading checks; {manifest.AssetCount} MWL asset IDs. Original parser and compiled plugin decisions; native scene/scan/write boundaries substituted. No Unity world or performance measurement.");
+            System.Console.WriteLine($"PASS: {Checks} altar loading checks; {manifest.AssetCount} MWL asset IDs. Original parser, cache and file writes; native scene and scan boundaries substituted.");
         }
         finally
         {
+            loader.SetValue(null, previous);
             Directory.Delete(scratch, recursive: true);
         }
     }
 
-    private sealed class NameOnlyLoader : RealProxy
+    private sealed class TestLoader : RealProxy
     {
         internal readonly AssetID RoomId = new AssetID(7, 0, 0, 1);
-        internal NameOnlyLoader() : base(typeof(IAssetLoader)) { }
+        private readonly bool _scan;
+        internal TestLoader(bool scan = false) : base(typeof(IAssetLoader)) => _scan = scan;
 
         public override IMessage Invoke(IMessage message)
         {
             var call = (IMethodCallMessage)message;
-            bool known = RoomId.Equals(call.GetArg(0));
+            AssetID id = (AssetID)call.GetArg(0);
+            if (_scan) Queried.Add(id);
+            if (UseRealScan && call.MethodName == nameof(IAssetLoader.Load))
+            {
+                FailedLoads++;
+                return new ReturnMessage(LoadResult.Failed, null, 0, call.LogicalCallContext, call);
+            }
+            if (UseRealScan && call.MethodName == nameof(IAssetLoader.Release))
+            {
+                Releases++;
+                return new ReturnMessage(null, null, 0, call.LogicalCallContext, call);
+            }
+            bool known = RoomId.Equals(id);
             object result = call.MethodName switch
             {
-                nameof(IAssetLoader.IsAvailable) => known,
+                nameof(IAssetLoader.IsAvailable) => _scan || known,
                 nameof(IAssetLoader.GetName) when known => " dvergr_new_bossroom_ENTRANCE02 ",
                 _ => throw new InvalidOperationException("Unexpected asset access during name lookup: " + call.MethodName)
             };
@@ -95,7 +116,7 @@ internal static class Program
 
     private static void CheckPrefabNames(Assembly plugin)
     {
-        var loader = new NameOnlyLoader();
+        var loader = new TestLoader();
         FieldInfo field = typeof(Runtime).GetField("s_assetLoader", Static)!;
         object? previous = field.GetValue(null);
         field.SetValue(null, loader.GetTransparentProxy());
@@ -174,26 +195,11 @@ internal static class Program
         catch (TargetInvocationException ex) when (ex.GetBaseException().Message == "fixture component state") { }
     }
 
-    private static void CheckEmptyLocationStamp()
-    {
-        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
-        Type type = Generator.GetNestedType("EmptyLocations", BindingFlags.NonPublic)!;
-        object New(string inputs) => Activator.CreateInstance(type, flags, null, new object[] { inputs }, null)!;
-        const string ids = "one\ntwo";
-        string stamp = (string)type.GetMethod("Stamp", flags)!.Invoke(New("plugins"), new object[] { "reference", ids })!;
-        string stored = stamp + "\n" + ids;
-        HashSet<string> Read(string text, string inputs = "plugins", string reference = "reference")
-        {
-            object index = New(inputs);
-            type.GetMethod("Read", flags)!.Invoke(index, new object[] { text, reference });
-            return (HashSet<string>)type.GetField("Previous", flags)!.GetValue(index)!;
-        }
-        Check(Read(stored).SetEquals(new[] { "one", "two" }), "matching empty locations are reusable");
-        Check(Read(stored, "changed").Count == 0, "changed inputs invalidate the index");
-        Check(Read(stored, reference: "edited").Count == 0, "edited output invalidates the index");
-        Check(Read(stored + "\nextra").Count == 0, "modified index is ignored");
-        Check(Read(stamp).Count == 0, "truncated index is ignored");
-    }
+    private static ZoneSystem.ZoneLocation Location(string name, AssetID id) =>
+        new() { m_prefabName = name, m_prefab = new SoftReference<UnityEngine.GameObject>(id) };
+
+    private static void LoaderPostfix() { }
+    private sealed class FixturePlugin : BaseUnityPlugin { }
 
     private static void CheckAutomaticPolicy(Assembly plugin, string manifestPath, string scratch, List<AssetID> ids)
     {
@@ -201,64 +207,112 @@ internal static class Program
         Type files = plugin.GetType("BossRules.AltarConfigurationFiles", true)!;
         string placeholder = (string)files.GetMethod("BuildReferencePlaceholderYaml", Static)!.Invoke(null, null)!;
         bool MayWrite() => (bool)Generator.GetMethod("CanWritePartialReference", Static)!.Invoke(null, new object[] { ReferencePath })!;
+        void Manual() => Copy(Generator.GetMethod("ExportFullReference", Static)!).Invoke(null, null);
+        void Enter(int expected, string reason)
+        {
+            Reset(); Auto();
+            Check(Builds == expected && Done(), reason);
+        }
+
         Check(MayWrite(), "new reference permits partial generation");
         File.WriteAllText(ReferencePath, placeholder);
         Check(MayWrite(), "startup placeholder permits partial generation");
         File.WriteAllText(ReferencePath, header + "\n[]\n");
         Check(MayWrite(), "marked partial reference permits refresh");
-        const string full = "# full export\n- prefab: MWL_Test\n  itemStands: []\n";
-        File.WriteAllText(ReferencePath, full);
+        File.WriteAllText(ReferencePath, "# legacy full export\n- prefab: A\n");
         Check(!MayWrite(), "existing full reference cannot become partial");
 
-        Reset(); Auto();
-        Check(Builds == 1 && LastExclusions == null && Writes == 1, "without MWL, normal full auto scan remains available");
-        Check(LastReuse, "automatic scan consults the empty-location index");
+        // Exercise the same Harmony target as Jotunn without initializing Unity or loading Jotunn.
+        var harmony = new Harmony("BossRules.Tests.AltarReference");
+        var loader = typeof(AssetID).Assembly.GetType("SoftReferenceableAssets.AssetBundleLoader", true)!;
+        var method = loader.GetMethod("GetAllAssetPathsMappedToAssetID")!;
+        harmony.Patch(method, postfix: new HarmonyMethod(typeof(Program).GetMethod(nameof(LoaderPostfix), Static)));
+        Check(Harmony.GetAllPatchedMethods().Contains(method), "asset loader really is patched");
+        Enter(1, "legacy output without a stamp is scanned once");
+        Check(!LastPartial, "normal automatic export is full");
         Auto(); Check(Builds == 1, "completed auto scan does not repeat per Update");
+        string full = File.ReadAllText(ReferencePath);
+        string stamp = Path.Combine(scratch, "cache", ".altar-reference.sha256");
+        string initial = File.ReadAllText(stamp);
+        Enter(0, "unchanged world skips scan even with patched asset loader");
+        Manual();
+        Check(Builds == 1 && !LastPartial, "manual refresh ignores a matching stamp");
+        Enter(0, "manual refresh permits reuse on next world");
+        harmony.UnpatchSelf();
+
+        var locations = World.m_locations;
+        locations.Add(Location("B", new AssetID(0xB055, 0, 0, 2)));
+        Enter(1, "new location invalidates stamp");
+        Check(File.ReadAllText(stamp) != initial && File.ReadAllText(ReferencePath) == full, "stamp updates even for identical output");
+        locations.Reverse();
+        Enter(0, "reordering distinct locations does not force a scan");
+        locations[0].m_prefabName = "Renamed";
+        Enter(1, "renamed location invalidates stamp");
+        locations[0] = Location("Renamed", new AssetID(0xB055, 0, 0, 3));
+        Enter(1, "changed asset ID invalidates stamp");
+        locations.RemoveAt(0);
+        Enter(1, "removed location invalidates stamp");
+        PluginInfo info = new();
+        PropertyInfo instance = typeof(PluginInfo).GetProperty("Instance")!;
+        instance.SetValue(info, FormatterServices.GetUninitializedObject(typeof(FixturePlugin)));
+        Chainloader.PluginInfos["fixture"] = info;
+        Enter(1, "added plugin invalidates stamp");
+        Enter(0, "same plugin set is reusable");
+        instance.SetValue(info, FormatterServices.GetUninitializedObject(plugin.GetType("BossRules.BossRulesPlugin", true)!));
+        Enter(1, "same plugin GUID with a different module invalidates stamp");
+        Chainloader.PluginInfos.Remove("fixture");
+        Enter(1, "removed plugin invalidates stamp");
+        File.WriteAllText(ReferencePath, "truncated");
+        Enter(1, "edited output invalidates stamp");
+        File.Delete(ReferencePath);
+        Enter(1, "missing output invalidates stamp");
+        File.WriteAllText(stamp, "broken");
+        Enter(1, "damaged stamp triggers regeneration");
+
+        locations[0].m_prefabName = "Changed";
+        UseRealScan = true;
+        Reset(); Auto(); Auto(); Manual();
+        UseRealScan = false;
+        Check(FailedLoads == 2 && Releases == 2, "failed loads are released and do not repeat per Update");
+        Check(File.ReadAllText(stamp) == initial && File.ReadAllText(ReferencePath) == full,
+            "failed prefab lookup leaves both files intact");
+        ScanCount = 0;
+        Reset(); Auto(); Manual();
+        Check(!Done() && File.ReadAllText(stamp) == initial && File.ReadAllText(ReferencePath) == full,
+            "empty automatic and manual captures preserve previous output and stamp");
+        ScanCount = 1;
+        Enter(1, "incomplete attempt still needs a scan");
+        Enter(0, "successful retry is reusable");
+
         InstallMwl(Path.Combine(Path.GetDirectoryName(manifestPath)!, "More_World_Locations_AIO.dll"));
-        Reset(); Auto();
-        Check(Builds == 0 && Writes == 0 && File.ReadAllText(ReferencePath) == full, "MWL preserves full reference before scanning");
-
+        Enter(0, "MWL preserves full reference before scanning");
+        Check(File.ReadAllText(ReferencePath) == full, "MWL did not replace full output");
         File.WriteAllText(ReferencePath, placeholder);
-        Reset(); Auto();
-        Check(Builds == 1 && Writes == 1 && LastExclusions != null && ids.All(LastExclusions.Contains), "automatic scan receives every installed MWL exclusion");
-        Check(LastReuse, "partial automatic scan retains cache eligibility after exclusions");
-        Check(LastExclusions!.Count == ids.Count, "exclusions contain only manifest IDs");
-        int builds = Builds;
-        Auto(); Check(Builds == builds, "restricted auto scan completes once");
-        Copy(Generator.GetMethod("ExportFullReference", Static)!).Invoke(null, null);
-        Check(Builds == builds + 1 && LastExclusions == null, "explicit full export bypasses automatic MWL exclusions");
-        Check(!LastReuse, "manual export bypasses the automatic index");
-
-        MethodInfo capture = Copy(Generator.GetMethod("TryCaptureReferenceEntries", Static)!);
-        var excluded = new HashSet<AssetID>(ids);
-        var loaded = new List<ZoneSystem.ZoneLocation>();
+        AssetID unrelated = locations[0].m_prefab.m_assetID;
+        Check(!ids.Contains(unrelated), "unrelated fixture ID is outside MWL manifest");
+        locations.AddRange(ids.Select(id => Location(id.ToString(), id)));
+        Enter(1, "MWL placeholder permits generation");
+        Check(LastPartial && Scanned.SequenceEqual(new[] { unrelated }), "partial export contains only ordinary location");
         foreach (AssetID id in ids)
-        {
-            var location = new ZoneSystem.ZoneLocation { m_prefab = new SoftReference<UnityEngine.GameObject>(id) };
-            object?[] captureArgs = { location, excluded, new HashSet<string>(), loaded, null, null };
-            Check(!(bool)capture.Invoke(null, captureArgs)!, "excluded location is rejected");
-        }
-        Check(ValidityQueries == 0 && loaded.Count == 0, "all MWL exclusions precede even loader validity access");
-        AssetID unrelated = new AssetID(0xB055, 0, 0, 1);
-        Check(!excluded.Contains(unrelated), "unrelated fixture ID is outside installed manifest");
-        object?[] ordinary = { new ZoneSystem.ZoneLocation { m_prefab = new SoftReference<UnityEngine.GameObject>(unrelated) }, excluded, new HashSet<string>(), loaded, null, null };
-        capture.Invoke(null, ordinary);
-        Check(ValidityQueries == 1, "non-MWL locations reach the normal loader validation");
+            Check(!Queried.Contains(id), "MWL exclusion precedes even loader validity access");
+        Enter(0, "partial export is reusable");
+        Check(Queried.SetEquals(new[] { unrelated }), "cache lookup also avoids excluded loader access");
+        Manual();
+        Check(Builds == 1 && !LastPartial && ids.All(Scanned.Contains), "explicit full export includes MWL locations");
+        Enter(0, "manual full export survives next MWL startup");
+        File.WriteAllText(ReferencePath, placeholder);
 
         InstallMwl(Path.Combine(scratch, "Missing.dll"));
-        Reset(); Auto(); Auto();
-        Check(Builds == 0 && Writes == 0 && Done(), "missing manifest defers this world without full fallback or repeated scans");
+        Enter(0, "missing manifest defers this world without full fallback");
         File.WriteAllText(Path.Combine(scratch, "assetBundleManifest_full"), "invalid manifest");
-        Reset(); Auto();
-        Check(Builds == 0 && Writes == 0 && Done(), "malformed manifest preserves references and defers scanning");
+        Enter(0, "malformed manifest defers scanning");
+        Check(File.ReadAllText(ReferencePath) == placeholder, "missing or invalid manifest preserves output");
 
         InstallMwl(Path.Combine(Path.GetDirectoryName(manifestPath)!, "More_World_Locations_AIO.dll"));
-        Reset(); Server = false; Auto();
-        Copy(Generator.GetMethod("ExportFullReference", Static)!).Invoke(null, null);
-        Check(Builds == 0 && Writes == 0 && !Done(), "remote clients cannot auto scan or explicitly export");
-        Server = true; Authority = false; Auto();
-        Copy(Generator.GetMethod("ExportFullReference", Static)!).Invoke(null, null);
-        Check(Builds == 0 && Writes == 0, "server role without sync authority cannot scan");
+        Reset(); Server = false; Auto(); Manual();
+        Check(Builds == 0 && Queried.Count == 0 && !Done(), "remote clients cannot auto scan or explicitly export");
+        Server = true; Authority = false; Auto(); Manual();
+        Check(Builds == 0 && Queried.Count == 0, "server role without sync authority cannot scan");
         Authority = true;
     }
 
@@ -271,7 +325,7 @@ internal static class Program
     private static void Reset()
     {
         Generator.GetMethod("ResetAutoRefresh", Static)!.Invoke(null, null);
-        Builds = Writes = 0; LastExclusions = null; Server = Authority = true;
+        Builds = 0; Queried.Clear(); Scanned.Clear(); Server = Authority = true;
     }
     private static bool Done() => (bool)Generator.GetField("_autoRefreshDone", Static)!.GetValue(null)!;
     private static void Auto() => Copy(Generator.GetMethod("TryAutoRefreshReferenceConfigurationFile", Static)!).Invoke(null, null);
@@ -281,7 +335,7 @@ internal static class Program
         Checks++;
     }
 
-    // Run production control flow, replacing only native scene/clock and scan/write boundaries.
+    // Run production control flow with isolated paths and a substitute for the native scene scan.
     private static MethodInfo Copy(MethodInfo method)
     {
         using var body = new DynamicMethodDefinition(method);
@@ -297,9 +351,7 @@ internal static class Program
                 "get_AltarReferenceYamlFilePath" => nameof(GetReferencePath), _ => null
             } : type == Generator.FullName ? target.Name switch
             {
-                "IsQueenDungeonReferenceDataReady" => nameof(Ready),
-                "BuildReferenceConfigurationContent" => nameof(RecordScan),
-                "WriteReferenceConfigurationFile" => nameof(RecordWrite), _ => null
+                "BuildReferenceConfigurationContent" => nameof(RecordScan), _ => null
             } : type == "BossRules.AltarRuntime" ? target.Name switch
             {
                 "IsGameDataReady" => nameof(Ready), "RestoreComponents" => nameof(RecordRestore),
@@ -313,7 +365,6 @@ internal static class Program
                 : type == "UnityEngine.Time" ? nameof(Clock)
                 : type == "UnityEngine.Object" && target.Name == "op_Equality" ? nameof(SameObject)
                 : type == "UnityEngine.Object" && target.Name == "op_Inequality" ? nameof(DifferentObject)
-                : type.StartsWith("SoftReferenceableAssets.SoftReference`1") && target.Name == "get_IsValid" ? nameof(RecordValidity)
                 : null;
             if (boundary == null) continue;
             instruction.OpCode = Mono.Cecil.Cil.OpCodes.Call;
@@ -334,13 +385,22 @@ internal static class Program
     private static ZoneSystem GetWorld() => World;
     private static bool SameObject(UnityEngine.Object? a, UnityEngine.Object? b) => ReferenceEquals(a, b);
     private static bool DifferentObject(UnityEngine.Object? a, UnityEngine.Object? b) => !ReferenceEquals(a, b);
-    private static bool RecordValidity(ref SoftReference<UnityEngine.GameObject> prefab) { ValidityQueries++; return false; }
-    private static string RecordScan(out int count, HashSet<AssetID>? exclusions, bool reuse)
+    private static string RecordScan(out int count, List<(ZoneSystem.ZoneLocation Location, string Name)> targets, bool partial)
     {
-        LastReuse = reuse;
-        count = 1; Builds++; LastExclusions = exclusions; return "fixture content";
+        if (UseRealScan)
+        {
+            // Replace Unity's native null check, but execute the real load/release loop.
+            var capture = Copy(Generator.GetMethod("CaptureReferenceEntries", Static)!);
+            try { capture.Invoke(null, new object[] { targets }); }
+            catch (TargetInvocationException ex) when (ex.InnerException is InvalidDataException invalid) { throw invalid; }
+            throw new InvalidOperationException("The failed asset was accepted.");
+        }
+        LastPartial = partial;
+        Scanned.AddRange(targets.Select(target => target.Location.m_prefab.m_assetID));
+        count = ScanCount;
+        Builds++;
+        return (partial ? Generator.GetField("PartialReferenceHeader", Static)!.GetRawConstantValue() + "\n" : "") + "- prefab: A\n";
     }
-    private static void RecordWrite(string content) => Writes++;
     private static bool IsAltarEnabled() => AltarEnabled;
     private static OfferingBowl[] ScanBowls(UnityEngine.Component root, bool inactive) { BowlScans++; return Array.Empty<OfferingBowl>(); }
     private static ItemStand[] ScanStands(UnityEngine.Component root, bool inactive) { StandScans++; return Array.Empty<ItemStand>(); }

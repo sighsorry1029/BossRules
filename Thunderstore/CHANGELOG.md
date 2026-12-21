@@ -1,3 +1,10 @@
+## 1.1.12
+
+- Hosts and dedicated servers now reuse `BossRules.altar.reference.yml` on repeat world loads, including with Jötunn installed. The first load after updating builds the cache. Changes to the game version, plugins or registered locations trigger a new scan.
+- If a mod changes an altar through settings or asset files alone, run `bossrules:reference altar` after the world loads. Automatic scans still skip More World Locations AIO interiors and preserve existing full references.
+- Updated the bundled ServerSync for Valheim 1.0.32 to prevent temporary network queues from accumulating across connections.
+- Update the host or dedicated server and all clients together.
+
 ## 1.1.11
 
 - Use Valheim's Forsaken Power key (`F` by default) for both actions. When remote selection is available, tap to activate on release or hold for 0.33 seconds to open the menu. Release the key and left-click a power to equip it without resetting the cooldown.
